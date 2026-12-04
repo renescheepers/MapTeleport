@@ -38,7 +38,6 @@ public:
 		int32 RequestId);
 
 	bool ShouldSuppressFallDamage(AFGCharacterBase* Character) const;
-	bool ShouldSuppressFogOfWar(const UFGActorRepresentation* Representation) const;
 
 #if !UE_SERVER
 	void HandleMapOpened(UFGMapWidget* MapWidget);
@@ -88,7 +87,6 @@ private:
 	void TickServerJobs(double Now);
 	void TickPostLandingGuards(double Now);
 	void InstallFallDamageHook();
-	void InstallFogOfWarHooks();
 	void SuppressFogOfWarForJob(UWorld* World, FServerTeleportJob& Job);
 	void RestoreFogOfWarForJob(const FServerTeleportJob& Job);
 	void FinishServerJobWithRollback(FServerTeleportJob& Job, EMapTeleportResult Result);
@@ -98,8 +96,6 @@ private:
 	TMap<TWeakObjectPtr<AFGPlayerController>, double> LastTeleportRequestTime;
 	FTSTicker::FDelegateHandle TickerHandle;
 	FDelegateHandle FallDamageHookHandle;
-	FDelegateHandle FogRevealTypeHookHandle;
-	FDelegateHandle FogRevealRadiusHookHandle;
 
 #if !UE_SERVER
 	struct FClientPendingTeleport

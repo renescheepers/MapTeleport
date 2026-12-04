@@ -402,7 +402,6 @@ void UMapTeleportSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	}
 
 	InstallFallDamageHook();
-	InstallFogOfWarHooks();
 
 #if !UE_SERVER
 	if (!IsRunningDedicatedServer())
@@ -428,18 +427,6 @@ void UMapTeleportSubsystem::Deinitialize()
 	{
 		UNSUBSCRIBE_METHOD(AFGCharacterBase::CheckFallDamage, FallDamageHookHandle);
 		FallDamageHookHandle.Reset();
-	}
-
-	if (FogRevealTypeHookHandle.IsValid())
-	{
-		UNSUBSCRIBE_METHOD(UFGActorRepresentation::GetFogOfWarRevealType, FogRevealTypeHookHandle);
-		FogRevealTypeHookHandle.Reset();
-	}
-
-	if (FogRevealRadiusHookHandle.IsValid())
-	{
-		UNSUBSCRIBE_METHOD(UFGActorRepresentation::GetFogOfWarRevealRadius, FogRevealRadiusHookHandle);
-		FogRevealRadiusHookHandle.Reset();
 	}
 
 	ActiveServerJobs.Empty();
@@ -478,82 +465,6 @@ void UMapTeleportSubsystem::InstallFallDamageHook()
 				}
 			}
 		});
-}
-
-void UMapTeleportSubsystem::InstallFogOfWarHooks()
-{
-	UFGActorRepresentation* RepCDO = GetMutableDefault<UFGActorRepresentation>();
-	if (!RepCDO)
-	{
-		return;
-	}
-
-	if (!FogRevealTypeHookHandle.IsValid())
-	{
-		FogRevealTypeHookHandle = SUBSCRIBE_METHOD_VIRTUAL(
-			UFGActorRepresentation::GetFogOfWarRevealType,
-			RepCDO,
-			[](auto& Scope, const UFGActorRepresentation* Rep)
-			{
-				if (GMapTeleportHookSubsystem.IsValid() && GMapTeleportHookSubsystem->ShouldSuppressFogOfWar(Rep))
-				{
-					Scope.Override(EFogOfWarRevealType::FOWRT_None);
-				}
-			});
-	}
-
-	if (!FogRevealRadiusHookHandle.IsValid())
-	{
-		FogRevealRadiusHookHandle = SUBSCRIBE_METHOD_VIRTUAL(
-			UFGActorRepresentation::GetFogOfWarRevealRadius,
-			RepCDO,
-			[](auto& Scope, const UFGActorRepresentation* Rep)
-			{
-				if (GMapTeleportHookSubsystem.IsValid() && GMapTeleportHookSubsystem->ShouldSuppressFogOfWar(Rep))
-				{
-					Scope.Override(0.0f);
-				}
-			});
-	}
-}
-
-bool UMapTeleportSubsystem::ShouldSuppressFogOfWar(const UFGActorRepresentation* Representation) const
-{
-	if (!Representation)
-	{
-		return false;
-	}
-
-	const AActor* RealActor = Representation->GetRealActor();
-
-	for (const TPair<TWeakObjectPtr<AFGPlayerController>, FServerTeleportJob>& Pair : ActiveServerJobs)
-	{
-		const FServerTeleportJob& Job = Pair.Value;
-		if (Job.PlayerRepresentation.Get() == Representation
-			|| (RealActor && Job.Character.Get() == RealActor))
-		{
-			return true;
-		}
-	}
-
-#if !UE_SERVER
-	if (ClientPending.bHolding)
-	{
-		UWorld* World = OverlayWorld.IsValid() ? OverlayWorld.Get() : GetWorld();
-		if (AFGPlayerController* PC = World ? Cast<AFGPlayerController>(World->GetFirstPlayerController()) : nullptr)
-		{
-			if (APawn* LocalPawn = PC->GetPawn())
-			{
-				if (RealActor == LocalPawn)
-				{
-					return true;
-				}
-			}
-		}
-	}
-#endif
-
-	return false;
 }
 
 void UMapTeleportSubsystem::SuppressFogOfWarForJob(UWorld* World, FServerTeleportJob& Job)
@@ -819,6 +730,24 @@ void UMapTeleportSubsystem::TickServerJobs(double Now)
 			if (Move->MovementMode != MOVE_Flying)
 			{
 				Move->SetMovementMode(MOVE_Flying);
+			}
+		}
+
+		if (Job.bFogRevealSuppressed)
+		{
+			if (UFGActorRepresentation* Rep = Job.PlayerRepresentation.Get())
+			{
+				EFogOfWarRevealType CurType = EFogOfWarRevealType::FOWRT_None;
+				float CurRadius = 0.0f;
+				FActorRepresentationProtectedAccess::GetFogReveal(Rep, CurType, CurRadius);
+				if (CurType != EFogOfWarRevealType::FOWRT_None || CurRadius > 0.0f)
+				{
+					FActorRepresentationProtectedAccess::SetFogReveal(Rep, EFogOfWarRevealType::FOWRT_None, 0.0f);
+					if (AFGActorRepresentationManager* RepMgr = Rep->GetActorRepresentationManager())
+					{
+						RepMgr->UpdateRepresentation(Rep);
+					}
+				}
 			}
 		}
 
