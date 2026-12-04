@@ -1,0 +1,9 @@
+Binaries/
+Intermediate/
+Saved/
+dist/
+*.smod
+.DS_Store
+.vs/
+*.sln
+*.vcxproj*
