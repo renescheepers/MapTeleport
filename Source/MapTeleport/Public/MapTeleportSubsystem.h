@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Containers/Ticker.h"
+#include "FGActorRepresentation.h"
 #include "MapTeleportTypes.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "MapTeleportSubsystem.generated.h"
@@ -37,6 +38,7 @@ public:
 		int32 RequestId);
 
 	bool ShouldSuppressFallDamage(AFGCharacterBase* Character) const;
+	bool ShouldSuppressFogOfWar(const UFGActorRepresentation* Representation) const;
 
 #if !UE_SERVER
 	void HandleMapOpened(UFGMapWidget* MapWidget);
@@ -53,6 +55,7 @@ private:
 		TWeakObjectPtr<UMapTeleportRCO> RCO;
 		TWeakObjectPtr<AFGPlayerController> PC;
 		TWeakObjectPtr<AFGCharacterPlayer> Character;
+		TWeakObjectPtr<UFGActorRepresentation> PlayerRepresentation;
 		FVector2D NormalizedMapPos = FVector2D::ZeroVector;
 		FVector TargetWorldXY = FVector::ZeroVector;
 		FVector HoldLocation = FVector::ZeroVector;
@@ -61,6 +64,11 @@ private:
 		int32 RequestId = 0;
 		double StartedAt = 0.0;
 		double BothReadyAt = 0.0;
+		EFogOfWarRevealType SavedFogRevealType = EFogOfWarRevealType::FOWRT_Dynamic;
+		float SavedFogRevealRadius = 0.0f;
+		uint8 OriginalFogByte = 0;
+		bool bHeightCheckedUpfront = false;
+		bool bFogRevealSuppressed = false;
 		bool bClientStreamingReady = false;
 	};
 
@@ -80,6 +88,9 @@ private:
 	void TickServerJobs(double Now);
 	void TickPostLandingGuards(double Now);
 	void InstallFallDamageHook();
+	void InstallFogOfWarHooks();
+	void SuppressFogOfWarForJob(UWorld* World, FServerTeleportJob& Job);
+	void RestoreFogOfWarForJob(const FServerTeleportJob& Job);
 	void FinishServerJobWithRollback(FServerTeleportJob& Job, EMapTeleportResult Result);
 
 	TMap<TWeakObjectPtr<AFGPlayerController>, FServerTeleportJob> ActiveServerJobs;
@@ -87,6 +98,8 @@ private:
 	TMap<TWeakObjectPtr<AFGPlayerController>, double> LastTeleportRequestTime;
 	FTSTicker::FDelegateHandle TickerHandle;
 	FDelegateHandle FallDamageHookHandle;
+	FDelegateHandle FogRevealTypeHookHandle;
+	FDelegateHandle FogRevealRadiusHookHandle;
 
 #if !UE_SERVER
 	struct FClientPendingTeleport
@@ -108,6 +121,7 @@ private:
 	void ShowOverlayForWorld(UWorld* World);
 	void RemoveOverlayFromViewport();
 	void UpdateOverlayState();
+	void UpdateOverlayPlacement();
 	void SetTransientStatus(const FText& Message, const FLinearColor& AccentColor, double DurationSeconds);
 	void TickClientState(double Now);
 	void RestoreClientInputState(AFGPlayerController* PC);

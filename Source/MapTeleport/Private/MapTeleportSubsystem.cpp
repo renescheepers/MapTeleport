@@ -3,6 +3,8 @@
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
+#include "FGActorRepresentation.h"
+#include "FGActorRepresentationManager.h"
 #include "FGCharacterBase.h"
 #include "FGCharacterMovementComponent.h"
 #include "FGCharacterPlayer.h"
@@ -24,7 +26,6 @@
 #include "Components/Image.h"
 #include "Components/PanelWidget.h"
 #include "Engine/GameViewportClient.h"
-#include "FGActorRepresentation.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Layout/WidgetPath.h"
 #include "MapTeleportInputProcessor.h"
@@ -46,6 +47,54 @@ namespace
 	constexpr int32 MaxWatchdogRescues = 2;
 
 	TWeakObjectPtr<UMapTeleportSubsystem> GMapTeleportHookSubsystem;
+
+	// Exposes protected AFGPlayerController UFUNCTIONs cleanly via member pointers.
+	struct FPlayerControllerProtectedAccess : public AFGPlayerController
+	{
+		static bool CallIsLevelStreamingComplete(const AFGPlayerController* PC)
+		{
+			if (!PC)
+			{
+				return false;
+			}
+			const auto Fn = &FPlayerControllerProtectedAccess::IsLevelStreamingComplete;
+			return (PC->*Fn)();
+		}
+
+#if !UE_SERVER
+		static void CallToggleMap(AFGPlayerController* PC)
+		{
+			if (!PC)
+			{
+				return;
+			}
+			const auto Fn = &FPlayerControllerProtectedAccess::ToggleMap;
+			(PC->*Fn)();
+		}
+#endif
+	};
+
+	// Exposes protected UFGActorRepresentation Fog of War fields via member pointers.
+	struct FActorRepresentationProtectedAccess : public UFGActorRepresentation
+	{
+		static void GetFogReveal(const UFGActorRepresentation* Rep, EFogOfWarRevealType& OutType, float& OutRadius)
+		{
+			if (Rep)
+			{
+				OutType = Rep->*(&FActorRepresentationProtectedAccess::mFogOfWarRevealType);
+				OutRadius = Rep->*(&FActorRepresentationProtectedAccess::mFogOfWarRevealRadius);
+			}
+		}
+
+		static void SetFogReveal(UFGActorRepresentation* Rep, EFogOfWarRevealType Type, float Radius)
+		{
+			if (Rep)
+			{
+				Rep->*(&FActorRepresentationProtectedAccess::mFogOfWarRevealType) = Type;
+				Rep->*(&FActorRepresentationProtectedAccess::mFogOfWarRevealRadius) = Radius;
+			}
+		}
+	};
 
 #if !UE_SERVER
 	const FLinearColor ColorHintOrange = FLinearColor::FromSRGBColor(FColor(229, 147, 68, 255));
@@ -353,6 +402,7 @@ void UMapTeleportSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	}
 
 	InstallFallDamageHook();
+	InstallFogOfWarHooks();
 
 #if !UE_SERVER
 	if (!IsRunningDedicatedServer())
@@ -378,6 +428,18 @@ void UMapTeleportSubsystem::Deinitialize()
 	{
 		UNSUBSCRIBE_METHOD(AFGCharacterBase::CheckFallDamage, FallDamageHookHandle);
 		FallDamageHookHandle.Reset();
+	}
+
+	if (FogRevealTypeHookHandle.IsValid())
+	{
+		UNSUBSCRIBE_METHOD(UFGActorRepresentation::GetFogOfWarRevealType, FogRevealTypeHookHandle);
+		FogRevealTypeHookHandle.Reset();
+	}
+
+	if (FogRevealRadiusHookHandle.IsValid())
+	{
+		UNSUBSCRIBE_METHOD(UFGActorRepresentation::GetFogOfWarRevealRadius, FogRevealRadiusHookHandle);
+		FogRevealRadiusHookHandle.Reset();
 	}
 
 	ActiveServerJobs.Empty();
@@ -416,6 +478,137 @@ void UMapTeleportSubsystem::InstallFallDamageHook()
 				}
 			}
 		});
+}
+
+void UMapTeleportSubsystem::InstallFogOfWarHooks()
+{
+	UFGActorRepresentation* RepCDO = GetMutableDefault<UFGActorRepresentation>();
+	if (!RepCDO)
+	{
+		return;
+	}
+
+	if (!FogRevealTypeHookHandle.IsValid())
+	{
+		FogRevealTypeHookHandle = SUBSCRIBE_METHOD_VIRTUAL(
+			UFGActorRepresentation::GetFogOfWarRevealType,
+			RepCDO,
+			[](auto& Scope, const UFGActorRepresentation* Rep)
+			{
+				if (GMapTeleportHookSubsystem.IsValid() && GMapTeleportHookSubsystem->ShouldSuppressFogOfWar(Rep))
+				{
+					Scope.Override(EFogOfWarRevealType::FOWRT_None);
+				}
+			});
+	}
+
+	if (!FogRevealRadiusHookHandle.IsValid())
+	{
+		FogRevealRadiusHookHandle = SUBSCRIBE_METHOD_VIRTUAL(
+			UFGActorRepresentation::GetFogOfWarRevealRadius,
+			RepCDO,
+			[](auto& Scope, const UFGActorRepresentation* Rep)
+			{
+				if (GMapTeleportHookSubsystem.IsValid() && GMapTeleportHookSubsystem->ShouldSuppressFogOfWar(Rep))
+				{
+					Scope.Override(0.0f);
+				}
+			});
+	}
+}
+
+bool UMapTeleportSubsystem::ShouldSuppressFogOfWar(const UFGActorRepresentation* Representation) const
+{
+	if (!Representation)
+	{
+		return false;
+	}
+
+	const AActor* RealActor = Representation->GetRealActor();
+
+	for (const TPair<TWeakObjectPtr<AFGPlayerController>, FServerTeleportJob>& Pair : ActiveServerJobs)
+	{
+		const FServerTeleportJob& Job = Pair.Value;
+		if (Job.PlayerRepresentation.Get() == Representation
+			|| (RealActor && Job.Character.Get() == RealActor))
+		{
+			return true;
+		}
+	}
+
+#if !UE_SERVER
+	if (ClientPending.bHolding)
+	{
+		UWorld* World = OverlayWorld.IsValid() ? OverlayWorld.Get() : GetWorld();
+		if (AFGPlayerController* PC = World ? Cast<AFGPlayerController>(World->GetFirstPlayerController()) : nullptr)
+		{
+			if (APawn* LocalPawn = PC->GetPawn())
+			{
+				if (RealActor == LocalPawn)
+				{
+					return true;
+				}
+			}
+		}
+	}
+#endif
+
+	return false;
+}
+
+void UMapTeleportSubsystem::SuppressFogOfWarForJob(UWorld* World, FServerTeleportJob& Job)
+{
+	AFGCharacterPlayer* Character = Job.Character.Get();
+	if (!World || !Character)
+	{
+		return;
+	}
+
+	if (AFGActorRepresentationManager* RepManager = AFGActorRepresentationManager::Get(World))
+	{
+		if (UFGActorRepresentation* Rep = RepManager->FindActorRepresentation(Character))
+		{
+			EFogOfWarRevealType PrevType = EFogOfWarRevealType::FOWRT_Dynamic;
+			float PrevRadius = 0.0f;
+			FActorRepresentationProtectedAccess::GetFogReveal(Rep, PrevType, PrevRadius);
+
+			Job.PlayerRepresentation = Rep;
+			Job.SavedFogRevealType = PrevType;
+			Job.SavedFogRevealRadius = PrevRadius;
+			Job.bFogRevealSuppressed = true;
+
+			FActorRepresentationProtectedAccess::SetFogReveal(Rep, EFogOfWarRevealType::FOWRT_None, 0.0f);
+			RepManager->UpdateRepresentation(Rep);
+		}
+	}
+}
+
+void UMapTeleportSubsystem::RestoreFogOfWarForJob(const FServerTeleportJob& Job)
+{
+	if (!Job.bFogRevealSuppressed)
+	{
+		return;
+	}
+
+	UFGActorRepresentation* Rep = Job.PlayerRepresentation.Get();
+	if (!Rep)
+	{
+		return;
+	}
+
+	FActorRepresentationProtectedAccess::SetFogReveal(Rep, Job.SavedFogRevealType, Job.SavedFogRevealRadius);
+
+	if (AFGActorRepresentationManager* RepManager = Rep->GetActorRepresentationManager())
+	{
+		RepManager->UpdateRepresentation(Rep);
+	}
+	else if (AFGCharacterPlayer* Character = Job.Character.Get())
+	{
+		if (AFGActorRepresentationManager* WorldRepMgr = AFGActorRepresentationManager::Get(Character->GetWorld()))
+		{
+			WorldRepMgr->UpdateRepresentation(Rep);
+		}
+	}
 }
 
 bool UMapTeleportSubsystem::ShouldSuppressFallDamage(AFGCharacterBase* Character) const
@@ -509,11 +702,15 @@ void UMapTeleportSubsystem::HandleServerTeleportRequest(
 	}
 
 	const FVector OriginLoc = Character->GetActorLocation();
-	if (!FMapTeleportFogCheck::IsNormalizedLocationExplored(World, NormalizedMapPos, &OriginLoc))
+	bool bHeightCheckedUpfront = false;
+	if (!FMapTeleportFogCheck::IsNormalizedLocationExplored(World, NormalizedMapPos, &OriginLoc, &bHeightCheckedUpfront))
 	{
 		Reject(EMapTeleportResult::Unexplored);
 		return;
 	}
+
+	uint8 OriginalFogByte = 0;
+	FMapTeleportFogCheck::SampleFogOfWarByte(World, NormalizedMapPos, OriginalFogByte, &OriginLoc);
 
 	const FVector TargetWorldPos = UFGMapFunctionLibrary::GetWorldPosition(Capture, NormalizedMapPos);
 	if (!FMapTeleportLanding::IsInsidePlayableWorldXY(TargetWorldPos.X, TargetWorldPos.Y))
@@ -538,7 +735,12 @@ void UMapTeleportSubsystem::HandleServerTeleportRequest(
 	Job.OriginRotation = Character->GetActorRotation();
 	Job.RequestId = RequestId;
 	Job.StartedAt = Now;
+	Job.OriginalFogByte = OriginalFogByte;
+	Job.bHeightCheckedUpfront = bHeightCheckedUpfront;
 	Job.bClientStreamingReady = PC->IsLocalController();
+
+	FServerTeleportJob& StoredJob = ActiveServerJobs.Add(PC, Job);
+	SuppressFogOfWarForJob(World, StoredJob);
 
 	if (UCharacterMovementComponent* Move = Character->GetCharacterMovement())
 	{
@@ -546,10 +748,10 @@ void UMapTeleportSubsystem::HandleServerTeleportRequest(
 		Move->SetMovementMode(MOVE_Flying);
 	}
 
-	Character->TeleportTo(HoldLoc, Job.OriginRotation, false, true);
-	ActiveServerJobs.Add(PC, Job);
+	Character->TeleportTo(HoldLoc, StoredJob.OriginRotation, false, true);
 
-	UE_LOG(LogMapTeleport, Log, TEXT("Teleport request %d: holding player at %s"), RequestId, *HoldLoc.ToCompactString());
+	UE_LOG(LogMapTeleport, Log, TEXT("Teleport request %d: holding player at %s (origFog=%u, upfrontHeight=%d)"),
+		RequestId, *HoldLoc.ToCompactString(), OriginalFogByte, bHeightCheckedUpfront ? 1 : 0);
 
 	if (RCO)
 	{
@@ -596,6 +798,7 @@ void UMapTeleportSubsystem::FinishServerJobWithRollback(FServerTeleportJob& Job,
 void UMapTeleportSubsystem::TickServerJobs(double Now)
 {
 	TArray<TWeakObjectPtr<AFGPlayerController>> CompletedKeys;
+	TArray<FServerTeleportJob> JobsToRestoreFog;
 
 	for (TPair<TWeakObjectPtr<AFGPlayerController>, FServerTeleportJob>& Pair : ActiveServerJobs)
 	{
@@ -605,6 +808,7 @@ void UMapTeleportSubsystem::TickServerJobs(double Now)
 
 		if (!PC || !Character || PC->GetPawn() != Character || !Character->IsAliveAndWell())
 		{
+			JobsToRestoreFog.Add(Job);
 			CompletedKeys.Add(Pair.Key);
 			continue;
 		}
@@ -619,7 +823,7 @@ void UMapTeleportSubsystem::TickServerJobs(double Now)
 		}
 
 		const double Elapsed = Now - Job.StartedAt;
-		const bool bServerStreamingReady = PC->IsLevelStreamingComplete();
+		const bool bServerStreamingReady = FPlayerControllerProtectedAccess::CallIsLevelStreamingComplete(PC);
 		const bool bTimedOut = Elapsed >= ServerMaxHoldSeconds;
 
 		if (bServerStreamingReady && Job.bClientStreamingReady)
@@ -648,6 +852,22 @@ void UMapTeleportSubsystem::TickServerJobs(double Now)
 
 		if (bFound)
 		{
+			// On headless dedicated servers without GPU HeightData_Test access, validate against actual terrain Z.
+			if (!Job.bHeightCheckedUpfront && Job.OriginalFogByte < 255)
+			{
+				const uint8 RequiredFog = FMapTeleportFogCheck::WorldZToFogByte(FeetLoc.Z);
+				if (static_cast<int32>(Job.OriginalFogByte) + 6 < static_cast<int32>(RequiredFog))
+				{
+					UE_LOG(LogMapTeleport, Log,
+						TEXT("Teleport request %d: terrain Z=%.0f requires fog >= %u (had %u) — rolling back as unexplored"),
+						Job.RequestId, FeetLoc.Z, RequiredFog, Job.OriginalFogByte);
+					FinishServerJobWithRollback(Job, EMapTeleportResult::Unexplored);
+					JobsToRestoreFog.Add(Job);
+					CompletedKeys.Add(Pair.Key);
+					continue;
+				}
+			}
+
 			const FRotator LandingRot(0.0, Job.OriginRotation.Yaw, 0.0);
 			Character->TeleportTo(StandCenter, LandingRot, false, true);
 			if (UCharacterMovementComponent* Move = Character->GetCharacterMovement())
@@ -696,12 +916,18 @@ void UMapTeleportSubsystem::TickServerJobs(double Now)
 			FinishServerJobWithRollback(Job, EMapTeleportResult::NoSafeLanding);
 		}
 
+		JobsToRestoreFog.Add(Job);
 		CompletedKeys.Add(Pair.Key);
 	}
 
 	for (const TWeakObjectPtr<AFGPlayerController>& Key : CompletedKeys)
 	{
 		ActiveServerJobs.Remove(Key);
+	}
+
+	for (const FServerTeleportJob& FinishedJob : JobsToRestoreFog)
+	{
+		RestoreFogOfWarForJob(FinishedJob);
 	}
 }
 
@@ -878,6 +1104,11 @@ void UMapTeleportSubsystem::HandleMapOpened(UFGMapWidget* MapWidget)
 	}
 
 	ActiveMapWidget = MapWidget;
+
+	// Pre-warm the HeightData_Test cache so the first Ctrl+Click has instant Fog of War validation.
+	uint8 WarmupHeight = 0;
+	FMapTeleportFogCheck::SampleMapHeightByte(MapWidget->GetWorld(), FVector2D(0.5, 0.5), WarmupHeight);
+
 	ShowOverlayForWorld(MapWidget->GetWorld());
 	UpdateOverlayState();
 }
@@ -954,6 +1185,8 @@ void UMapTeleportSubsystem::UpdateOverlayState()
 		return;
 	}
 
+	UpdateOverlayPlacement();
+
 	if (ClientPending.bActive)
 	{
 		ActiveOverlay->SetBannerState(
@@ -972,13 +1205,143 @@ void UMapTeleportSubsystem::UpdateOverlayState()
 	if (bMapOpen)
 	{
 		ActiveOverlay->SetBannerState(
-			FText::FromString(TEXT("Ctrl + Click an explored area on the map to teleport")),
+			FText::FromString(TEXT("Ctrl + Click map to teleport")),
 			ColorHintOrange,
 			true);
 		return;
 	}
 
 	ActiveOverlay->SetBannerState(FText::GetEmpty(), ColorHintOrange, false);
+}
+
+void UMapTeleportSubsystem::UpdateOverlayPlacement()
+{
+	if (!ActiveOverlay.IsValid())
+	{
+		return;
+	}
+
+	UFGMapWidget* MapWidget = ActiveMapWidget.Get();
+	if (!MapWidget)
+	{
+		ActiveOverlay->ResetToTopCenterPlacement();
+		return;
+	}
+
+	const FGeometry& OverlayGeom = ActiveOverlay->GetCachedGeometry();
+	const FVector2D OverlaySize = OverlayGeom.GetLocalSize();
+	if (OverlaySize.X < 64.0 || OverlaySize.Y < 64.0)
+	{
+		return;
+	}
+
+	// Walk up through parent panels and enclosing UUserWidgets (Widget_Window_DarkMode / Widget_MapContainer).
+	UWidget* TopOwnerWidget = MapWidget;
+	UWidget* Cursor = MapWidget;
+	for (int32 Step = 0; Step < 24 && Cursor; ++Step)
+	{
+		TopOwnerWidget = Cursor;
+		if (UPanelWidget* ParentPanel = Cursor->GetParent())
+		{
+			Cursor = ParentPanel;
+			continue;
+		}
+		if (UWidgetTree* Tree = Cast<UWidgetTree>(Cursor->GetOuter()))
+		{
+			if (UUserWidget* OwningUserWidget = Cast<UUserWidget>(Tree->GetOuter()))
+			{
+				Cursor = OwningUserWidget;
+				continue;
+			}
+		}
+		break;
+	}
+
+	TSet<UWidget*> Visited;
+	TArray<UWidget*> AllWidgets;
+	CollectWidgetsRecursive(TopOwnerWidget, Visited, AllWidgets);
+
+	UWidget* FooterWidget = nullptr;
+	UWidget* WindowWidget = nullptr;
+
+	for (UWidget* Widget : AllWidgets)
+	{
+		if (!Widget || !IsWidgetVisibleOnScreen(Widget))
+		{
+			continue;
+		}
+
+		const FString Name = Widget->GetName();
+		const FGeometry& Geom = Widget->GetCachedGeometry();
+		const FVector2D AbsSize = Geom.GetAbsoluteSize();
+
+		if (Name.Contains(TEXT("MarkerPicker")))
+		{
+			if (AbsSize.X >= 300.0 && AbsSize.Y >= 24.0 && AbsSize.Y <= 220.0)
+			{
+				FooterWidget = Widget;
+				break;
+			}
+		}
+
+		if (!WindowWidget && Name.Contains(TEXT("Widget_Window_DarkMode")) && AbsSize.X >= 400.0 && AbsSize.Y >= 300.0)
+		{
+			WindowWidget = Widget;
+		}
+	}
+
+	if (FooterWidget)
+	{
+		const FGeometry& FooterGeom = FooterWidget->GetCachedGeometry();
+		const FVector2D AbsTopLeft = FooterGeom.GetAbsolutePositionAtCoordinates(FVector2D(0.0, 0.0));
+		const FVector2D AbsBottomRight = FooterGeom.GetAbsolutePositionAtCoordinates(FVector2D(1.0, 1.0));
+		const FVector2D LocalTopLeft = OverlayGeom.AbsoluteToLocal(AbsTopLeft);
+		const FVector2D LocalBottomRight = OverlayGeom.AbsoluteToLocal(AbsBottomRight);
+		const float FooterWidth = static_cast<float>(LocalBottomRight.X - LocalTopLeft.X);
+		const float FooterHeight = static_cast<float>(LocalBottomRight.Y - LocalTopLeft.Y);
+		if (FooterHeight >= 24.0f && FooterHeight <= 220.0f && FooterWidth >= 300.0f)
+		{
+			const float LeftMargin = FMath::Max(16.0f, FooterWidth * 0.014f);
+			const float MaxWidth = FMath::Clamp(FooterWidth * 0.19f, 180.0f, 320.0f);
+			ActiveOverlay->SetFooterPlacement(
+				static_cast<float>(LocalTopLeft.X) + LeftMargin,
+				static_cast<float>(LocalTopLeft.Y),
+				FooterHeight,
+				MaxWidth);
+			return;
+		}
+	}
+
+	// Fallback: place in the bottom-left footer band between UFGMapWidget's bottom and the window's bottom.
+	if (WindowWidget)
+	{
+		const FGeometry& WinGeom = WindowWidget->GetCachedGeometry();
+		const FGeometry& MapGeom = MapWidget->GetCachedGeometry();
+		const FVector2D AbsMapBottomLeft = MapGeom.GetAbsolutePositionAtCoordinates(FVector2D(0.0, 1.0));
+		const FVector2D AbsWinBottomRight = WinGeom.GetAbsolutePositionAtCoordinates(FVector2D(1.0, 1.0));
+		const FVector2D LocalTopLeft = OverlayGeom.AbsoluteToLocal(AbsMapBottomLeft);
+		const FVector2D LocalBottomRight = OverlayGeom.AbsoluteToLocal(AbsWinBottomRight);
+		const float FooterWidth = static_cast<float>(LocalBottomRight.X - LocalTopLeft.X);
+		const float FooterHeight = static_cast<float>(LocalBottomRight.Y - LocalTopLeft.Y);
+		if (FooterHeight >= 24.0f && FooterHeight <= 220.0f && FooterWidth >= 300.0f)
+		{
+			const float LeftMargin = FMath::Max(16.0f, FooterWidth * 0.014f);
+			const float MaxWidth = FMath::Clamp(FooterWidth * 0.19f, 180.0f, 320.0f);
+			ActiveOverlay->SetFooterPlacement(
+				static_cast<float>(LocalTopLeft.X) + LeftMargin,
+				static_cast<float>(LocalTopLeft.Y),
+				FooterHeight,
+				MaxWidth);
+			return;
+		}
+	}
+
+	// Final fallback proportional to viewport size (matches bottom-left footer slot).
+	ActiveOverlay->SetFooterPlacement(
+		static_cast<float>(OverlaySize.X * 0.023),
+		static_cast<float>(OverlaySize.Y * 0.840),
+		static_cast<float>(OverlaySize.Y * 0.075),
+		FMath::Clamp(static_cast<float>(OverlaySize.X * 0.19), 180.0f, 320.0f));
 }
 
 bool UMapTeleportSubsystem::TryHandleMapClick(const FVector2D& ScreenSpacePos)
@@ -1099,7 +1462,7 @@ void UMapTeleportSubsystem::HandleClientTeleportHold(int32 RequestId, const FVec
 	{
 		if (ActiveMapWidget.IsValid())
 		{
-			PC->ToggleMap();
+			FPlayerControllerProtectedAccess::CallToggleMap(PC);
 		}
 
 		if (!ClientPending.bMoveInputIgnored)
@@ -1184,6 +1547,11 @@ void UMapTeleportSubsystem::RestoreClientInputState(AFGPlayerController* PC)
 
 void UMapTeleportSubsystem::TickClientState(double Now)
 {
+	if (ActiveMapWidget.IsValid() && ActiveOverlay.IsValid())
+	{
+		UpdateOverlayPlacement();
+	}
+
 	if (ClientPending.bActive)
 	{
 		UWorld* World = OverlayWorld.IsValid() ? OverlayWorld.Get() : GetWorld();
@@ -1203,7 +1571,7 @@ void UMapTeleportSubsystem::TickClientState(double Now)
 		// Remote multiplayer client: confirm both World Partition streaming AND local Chaos floor collision.
 		if (ClientPending.bHolding && !ClientPending.bStreamingNotified && PC && !PC->HasAuthority())
 		{
-			if (PC->IsLevelStreamingComplete())
+			if (FPlayerControllerProtectedAccess::CallIsLevelStreamingComplete(PC))
 			{
 				if (ClientPending.StreamReadyAt == 0.0)
 				{

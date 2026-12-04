@@ -8,13 +8,14 @@
 #include "GameFramework/Character.h"
 #include "GameFramework/PhysicsVolume.h"
 #include "GameFramework/WorldSettings.h"
+#include "MapTeleportFogCheck.h"
 
 namespace
 {
 	constexpr double SkyTraceStartZ = 300000.0;
 	constexpr double SkyTraceEndZ = -60000.0;
 	constexpr float MinWalkableNormalZ = 0.70f;
-	constexpr double HoldHeightOffsetCm = 3000.0;
+	constexpr double HoldHeightOffsetCm = 2500.0;
 	constexpr double DefaultHoldZ = 50000.0;
 	constexpr double MinSafeHoldZ = -40000.0;
 	constexpr double MaxSafeHoldZ = 280000.0;
@@ -133,15 +134,12 @@ bool FMapTeleportLanding::IsInsidePlayableWorldXY(double X, double Y)
 
 double FMapTeleportLanding::EstimateHoldZ(UWorld* World, const FVector2D& NormalizedPos)
 {
-	if (const UFGMapCompassSettings* Settings = UFGMapCompassSettings::Get())
+	double GroundZ = 0.0;
+	if (FMapTeleportFogCheck::EstimateGroundZ(World, NormalizedPos, GroundZ))
 	{
-		if (UFGWorldHeightData* HeightData = Settings->GetWorldHeightData())
+		if (FMath::IsFinite(GroundZ) && GroundZ > -50000.0 && GroundZ < 260000.0)
 		{
-			const float GroundZ = HeightData->GetZValueFromNormalizedPosition(NormalizedPos);
-			if (FMath::IsFinite(GroundZ) && GroundZ > -50000.0f && GroundZ < 260000.0f)
-			{
-				return FMath::Clamp(static_cast<double>(GroundZ) + HoldHeightOffsetCm, MinSafeHoldZ, MaxSafeHoldZ);
-			}
+			return FMath::Clamp(GroundZ + HoldHeightOffsetCm, MinSafeHoldZ, MaxSafeHoldZ);
 		}
 	}
 
