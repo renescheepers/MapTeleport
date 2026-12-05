@@ -101,7 +101,7 @@ void SMapTeleportOverlay::Construct(const FArguments& InArgs)
 								[
 									SAssignNew(BannerText, STextBlock)
 									.Visibility(EVisibility::SelfHitTestInvisible)
-									.Text(FText::FromString(TEXT("Ctrl + Click map to teleport")))
+									.Text(FText::FromString(TEXT("Shift + Click map to teleport")))
 									.ColorAndOpacity(ColorTextPrimary)
 									.AutoWrapText(true)
 								]

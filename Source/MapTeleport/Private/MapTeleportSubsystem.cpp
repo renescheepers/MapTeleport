@@ -1169,7 +1169,7 @@ void UMapTeleportSubsystem::HandleMapOpened(UFGMapWidget* MapWidget)
 
 	ActiveMapWidget = MapWidget;
 
-	// Pre-warm the HeightData_Test cache so the first Ctrl+Click has instant Fog of War validation.
+	// Pre-warm the HeightData_Test cache so the first Shift+Click has instant Fog of War validation.
 	uint8 WarmupHeight = 0;
 	FMapTeleportFogCheck::SampleMapHeightByte(MapWidget->GetWorld(), FVector2D(0.5, 0.5), WarmupHeight);
 
@@ -1278,7 +1278,7 @@ void UMapTeleportSubsystem::UpdateOverlayState()
 	if (bMapOpen)
 	{
 		ActiveOverlay->SetBannerState(
-			FText::FromString(TEXT("Ctrl + Click map to teleport")),
+			FText::FromString(TEXT("Shift + Click map to teleport")),
 			ColorHintOrange,
 			true);
 		return;

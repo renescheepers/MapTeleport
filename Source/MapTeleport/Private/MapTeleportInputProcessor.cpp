@@ -20,7 +20,8 @@ bool FMapTeleportInputProcessor::HandleMouseButtonDownEvent(FSlateApplication& S
 	}
 
 	if (MouseEvent.GetEffectingButton() != EKeys::LeftMouseButton
-		|| !MouseEvent.IsControlDown()
+		|| !MouseEvent.IsShiftDown()
+		|| MouseEvent.IsControlDown()
 		|| MouseEvent.IsAltDown())
 	{
 		return false;

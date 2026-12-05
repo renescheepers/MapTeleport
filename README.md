@@ -4,7 +4,7 @@
 
 Available on the Satisfactory Mod Repository: **[ficsit.app/mod/MapTeleport](https://ficsit.app/mod/MapTeleport)** (installable via Satisfactory Mod Manager).
 
-A simple mod that lets you open the map (M) and Ctrl + Left-Click anywhere you've already explored to teleport there.
+A simple mod that lets you open the map (M) and Shift + Left-Click anywhere you've already explored to teleport there.
 
 ## What it does
 
