@@ -3,6 +3,8 @@
 #include "SMapTeleportOverlay.h"
 
 #include "Styling/CoreStyle.h"
+#include "Styling/SlateTypes.h"
+#include "Widgets/Input/SButton.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/SBoxPanel.h"
@@ -13,13 +15,34 @@ namespace
 {
 	const FLinearColor ColorPanelBorder = FLinearColor::FromSRGBColor(FColor(83, 83, 83, 255));
 	const FLinearColor ColorPanelBg = FLinearColor::FromSRGBColor(FColor(40, 40, 40, 240));
+	const FLinearColor ColorButtonBg = FLinearColor::FromSRGBColor(FColor(56, 56, 58, 250));
 	const FLinearColor ColorAccentOrange = FLinearColor::FromSRGBColor(FColor(229, 147, 68, 255));
 	const FLinearColor ColorTextPrimary = FLinearColor::FromSRGBColor(FColor(235, 235, 235, 255));
 	constexpr float DefaultTopOffset = 22.0f;
+
+	const FButtonStyle& GetFlatBackButtonStyle()
+	{
+		static FButtonStyle Style = []()
+		{
+			FButtonStyle S = FCoreStyle::Get().GetWidgetStyle<FButtonStyle>("Button");
+			const FSlateBrush* White = FCoreStyle::Get().GetBrush("WhiteBrush");
+			S.Normal = *White;
+			S.Normal.TintColor = ColorButtonBg;
+			S.Hovered = *White;
+			S.Hovered.TintColor = ColorAccentOrange;
+			S.Pressed = *White;
+			S.Pressed.TintColor = FLinearColor::FromSRGBColor(FColor(196, 120, 48, 255));
+			S.NormalPadding = FMargin(0.0f);
+			S.PressedPadding = FMargin(0.0f);
+			return S;
+		}();
+		return Style;
+	}
 }
 
 void SMapTeleportOverlay::Construct(const FArguments& InArgs)
 {
+	OnBackClicked = InArgs._OnBackClicked;
 	SetVisibility(EVisibility::SelfHitTestInvisible);
 	const FSlateBrush* WhiteBrush = FCoreStyle::Get().GetBrush("WhiteBrush");
 
@@ -42,39 +65,70 @@ void SMapTeleportOverlay::Construct(const FArguments& InArgs)
 				.Visibility(EVisibility::SelfHitTestInvisible)
 				.MaxDesiredWidth(TAttribute<FOptionalSize>::CreateSP(this, &SMapTeleportOverlay::GetMaxBannerWidth))
 				[
-					SAssignNew(BannerContainer, SBorder)
+					SNew(SHorizontalBox)
 					.Visibility(EVisibility::SelfHitTestInvisible)
-					.BorderImage(WhiteBrush)
-					.BorderBackgroundColor(ColorPanelBorder)
-					.Padding(FMargin(1.0f))
+					+ SHorizontalBox::Slot()
+					.FillWidth(1.0f)
+					.VAlign(VAlign_Center)
 					[
-						SNew(SBorder)
+						SAssignNew(BannerContainer, SBorder)
 						.Visibility(EVisibility::SelfHitTestInvisible)
 						.BorderImage(WhiteBrush)
-						.BorderBackgroundColor(ColorPanelBg)
-						.Padding(FMargin(0.0f))
+						.BorderBackgroundColor(ColorPanelBorder)
+						.Padding(FMargin(1.0f))
 						[
-							SNew(SHorizontalBox)
+							SNew(SBorder)
 							.Visibility(EVisibility::SelfHitTestInvisible)
-							+ SHorizontalBox::Slot()
-							.AutoWidth()
+							.BorderImage(WhiteBrush)
+							.BorderBackgroundColor(ColorPanelBg)
+							.Padding(FMargin(0.0f))
 							[
-								SAssignNew(AccentStrip, SBorder)
+								SNew(SHorizontalBox)
 								.Visibility(EVisibility::SelfHitTestInvisible)
-								.BorderImage(WhiteBrush)
-								.BorderBackgroundColor(ColorAccentOrange)
-								.Padding(FMargin(2.5f, 0.0f))
+								+ SHorizontalBox::Slot()
+								.AutoWidth()
+								[
+									SAssignNew(AccentStrip, SBorder)
+									.Visibility(EVisibility::SelfHitTestInvisible)
+									.BorderImage(WhiteBrush)
+									.BorderBackgroundColor(ColorAccentOrange)
+									.Padding(FMargin(2.5f, 0.0f))
+								]
+								+ SHorizontalBox::Slot()
+								.FillWidth(1.0f)
+								.VAlign(VAlign_Center)
+								.Padding(FMargin(10.0f, 5.0f, 12.0f, 5.0f))
+								[
+									SAssignNew(BannerText, STextBlock)
+									.Visibility(EVisibility::SelfHitTestInvisible)
+									.Text(FText::FromString(TEXT("Ctrl + Click map to teleport")))
+									.ColorAndOpacity(ColorTextPrimary)
+									.AutoWrapText(true)
+								]
 							]
-							+ SHorizontalBox::Slot()
-							.FillWidth(1.0f)
-							.VAlign(VAlign_Center)
-							.Padding(FMargin(10.0f, 5.0f, 12.0f, 5.0f))
+						]
+					]
+					+ SHorizontalBox::Slot()
+					.AutoWidth()
+					.VAlign(VAlign_Center)
+					.Padding(FMargin(6.0f, 0.0f, 0.0f, 0.0f))
+					[
+						SAssignNew(BackButtonContainer, SBorder)
+						.Visibility(EVisibility::Collapsed)
+						.BorderImage(WhiteBrush)
+						.BorderBackgroundColor(ColorPanelBorder)
+						.Padding(FMargin(1.0f))
+						[
+							SNew(SButton)
+							.Visibility(EVisibility::Visible)
+							.ButtonStyle(&GetFlatBackButtonStyle())
+							.ContentPadding(FMargin(10.0f, 5.0f))
+							.ToolTipText(FText::FromString(TEXT("Teleport back to your previous location")))
+							.OnClicked(this, &SMapTeleportOverlay::HandleBackButtonClicked)
 							[
-								SAssignNew(BannerText, STextBlock)
-								.Visibility(EVisibility::SelfHitTestInvisible)
-								.Text(FText::FromString(TEXT("Ctrl + Click map to teleport")))
+								SNew(STextBlock)
+								.Text(FText::FromString(TEXT("Back")))
 								.ColorAndOpacity(ColorTextPrimary)
-								.AutoWrapText(true)
 							]
 						]
 					]
@@ -82,6 +136,15 @@ void SMapTeleportOverlay::Construct(const FArguments& InArgs)
 			]
 		]
 	];
+}
+
+FReply SMapTeleportOverlay::HandleBackButtonClicked()
+{
+	if (OnBackClicked.IsBound())
+	{
+		OnBackClicked.Execute();
+	}
+	return FReply::Handled();
 }
 
 void SMapTeleportOverlay::SetBannerState(const FText& InText, const FLinearColor& InAccentColor, bool bInVisible)
@@ -97,6 +160,14 @@ void SMapTeleportOverlay::SetBannerState(const FText& InText, const FLinearColor
 	if (BannerText.IsValid())
 	{
 		BannerText->SetText(InText);
+	}
+}
+
+void SMapTeleportOverlay::SetBackButtonVisible(bool bInVisible)
+{
+	if (BackButtonContainer.IsValid())
+	{
+		BackButtonContainer->SetVisibility(bInVisible ? EVisibility::SelfHitTestInvisible : EVisibility::Collapsed);
 	}
 }
 

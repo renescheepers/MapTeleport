@@ -11,6 +11,7 @@ A simple mod that lets you open the map (M) and Ctrl + Left-Click anywhere you'v
 - Only lets you teleport to areas you've actually uncovered on the map. Black fog-of-war spots are blocked, and teleporting won't reveal extra fog of war around where you land.
 - Waits until the terrain and collision finish loading before dropping you down, so you don't fall through the map or take fall damage.
 - If there's no safe place to stand where you clicked (water, steep cliff, stuck inside a building), it puts you back where you started.
+- After teleporting, a **Back** button appears in the map footer so you can jump back to your previous spot (and toggle back and forth).
 - You have to be on foot (get out of vehicles and hypertubes first).
 
 If you run into any bugs or broken landing spots, report them on [GitHub](https://github.com/renescheepers/MapTeleport/issues).

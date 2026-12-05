@@ -13,5 +13,6 @@ enum class EMapTeleportResult : uint8
 	Busy,
 	BadTarget,
 	NoSafeLanding,
+	NoPreviousLocation,
 	ServerMissingMod
 };

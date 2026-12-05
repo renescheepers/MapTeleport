@@ -33,6 +33,11 @@ public:
 		int32 RequestId,
 		const FVector2D& NormalizedMapPos);
 
+	void HandleServerTeleportBackRequest(
+		AFGPlayerController* PC,
+		UMapTeleportRCO* RCO,
+		int32 RequestId);
+
 	void HandleServerClientStreamingComplete(
 		AFGPlayerController* PC,
 		int32 RequestId);
@@ -57,6 +62,8 @@ private:
 		TWeakObjectPtr<UFGActorRepresentation> PlayerRepresentation;
 		FVector2D NormalizedMapPos = FVector2D::ZeroVector;
 		FVector TargetWorldXY = FVector::ZeroVector;
+		FVector ExactTargetLocation = FVector::ZeroVector;
+		FRotator TargetRotation = FRotator::ZeroRotator;
 		FVector HoldLocation = FVector::ZeroVector;
 		FVector OriginLocation = FVector::ZeroVector;
 		FRotator OriginRotation = FRotator::ZeroRotator;
@@ -66,9 +73,17 @@ private:
 		EFogOfWarRevealType SavedFogRevealType = EFogOfWarRevealType::FOWRT_Dynamic;
 		float SavedFogRevealRadius = 0.0f;
 		uint8 OriginalFogByte = 0;
+		bool bIsBackTeleport = false;
 		bool bHeightCheckedUpfront = false;
 		bool bFogRevealSuppressed = false;
 		bool bClientStreamingReady = false;
+	};
+
+	struct FPreviousTeleportLocation
+	{
+		TWeakObjectPtr<UWorld> World;
+		FVector Location = FVector::ZeroVector;
+		FRotator Rotation = FRotator::ZeroRotator;
 	};
 
 	struct FPostLandingGuard
@@ -92,6 +107,7 @@ private:
 	void FinishServerJobWithRollback(FServerTeleportJob& Job, EMapTeleportResult Result);
 
 	TMap<TWeakObjectPtr<AFGPlayerController>, FServerTeleportJob> ActiveServerJobs;
+	TMap<TWeakObjectPtr<AFGPlayerController>, FPreviousTeleportLocation> PreviousLocations;
 	TMap<TWeakObjectPtr<AFGCharacterPlayer>, FPostLandingGuard> PostLandingGuards;
 	TMap<TWeakObjectPtr<AFGPlayerController>, double> LastTeleportRequestTime;
 	FTSTicker::FDelegateHandle TickerHandle;
@@ -122,9 +138,11 @@ private:
 	void TickClientState(double Now);
 	void RestoreClientInputState(AFGPlayerController* PC);
 	void RequestMapTeleport(UWorld* World, const FVector2D& NormalizedMapPos);
+	void RequestTeleportBack();
 
 	TWeakObjectPtr<UFGMapWidget> ActiveMapWidget;
 	TWeakObjectPtr<UWorld> OverlayWorld;
+	TWeakObjectPtr<UWorld> PreviousLocationWorld;
 	TSharedPtr<SMapTeleportOverlay> ActiveOverlay;
 	TSharedPtr<FMapTeleportInputProcessor> InputProcessor;
 	FClientPendingTeleport ClientPending;
@@ -132,6 +150,7 @@ private:
 	FLinearColor TransientStatusColor = FLinearColor::White;
 	double TransientStatusExpiresAt = 0.0;
 	int32 NextClientRequestId = 0;
+	bool bHasPreviousLocation = false;
 	bool bMapHooksInstalled = false;
 #endif
 };

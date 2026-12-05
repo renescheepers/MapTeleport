@@ -16,6 +16,9 @@ public:
 	UFUNCTION(Server, Reliable, WithValidation)
 	void Server_RequestMapTeleport(int32 RequestId, FVector2D NormalizedMapPos);
 
+	UFUNCTION(Server, Reliable, WithValidation)
+	void Server_RequestTeleportBack(int32 RequestId);
+
 	UFUNCTION(Client, Reliable)
 	void Client_TeleportHold(int32 RequestId, FVector HoldLocation);
 

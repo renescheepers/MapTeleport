@@ -37,6 +37,28 @@ void UMapTeleportRCO::Server_RequestMapTeleport_Implementation(int32 RequestId, 
 	}
 }
 
+bool UMapTeleportRCO::Server_RequestTeleportBack_Validate(int32 RequestId)
+{
+	return RequestId > 0;
+}
+
+void UMapTeleportRCO::Server_RequestTeleportBack_Implementation(int32 RequestId)
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	if (UGameInstance* GI = World->GetGameInstance())
+	{
+		if (UMapTeleportSubsystem* Subsystem = GI->GetSubsystem<UMapTeleportSubsystem>())
+		{
+			Subsystem->HandleServerTeleportBackRequest(GetOwnerPlayerController(), this, RequestId);
+		}
+	}
+}
+
 void UMapTeleportRCO::Client_TeleportHold_Implementation(int32 RequestId, FVector HoldLocation)
 {
 #if !UE_SERVER

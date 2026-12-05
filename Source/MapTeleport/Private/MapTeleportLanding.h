@@ -20,4 +20,11 @@ namespace FMapTeleportLanding
 		double TargetY,
 		FVector& OutStandCenter,
 		FVector& OutFeetLocation);
+
+	bool FindSafeLandingNearExact(
+		UWorld* World,
+		const ACharacter* Character,
+		const FVector& TargetLocation,
+		FVector& OutStandCenter,
+		FVector& OutFeetLocation);
 }

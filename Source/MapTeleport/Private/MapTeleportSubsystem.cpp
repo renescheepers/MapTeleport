@@ -214,6 +214,7 @@ namespace
 					|| TypeStr == TEXT("SCheckBox")
 					|| TypeStr == TEXT("SSlider")
 					|| TypeStr == TEXT("SScrollBar")
+					|| TypeStr == TEXT("SMapTeleportOverlay")
 					|| TypeStr == TEXT("SMapItemFinderOverlay"))
 				{
 					return true;
@@ -377,6 +378,8 @@ namespace
 			return FText::FromString(TEXT("Target is outside the playable map"));
 		case EMapTeleportResult::NoSafeLanding:
 			return FText::FromString(TEXT("No safe landing spot found — returned to start"));
+		case EMapTeleportResult::NoPreviousLocation:
+			return FText::FromString(TEXT("No previous teleport location"));
 		case EMapTeleportResult::ServerMissingMod:
 			return FText::FromString(TEXT("Server does not have MapTeleport installed"));
 		default:
@@ -430,6 +433,7 @@ void UMapTeleportSubsystem::Deinitialize()
 	}
 
 	ActiveServerJobs.Empty();
+	PreviousLocations.Empty();
 	PostLandingGuards.Empty();
 	LastTeleportRequestTime.Empty();
 
@@ -437,6 +441,8 @@ void UMapTeleportSubsystem::Deinitialize()
 	UnregisterInputProcessor();
 	RemoveOverlayFromViewport();
 	ActiveMapWidget.Reset();
+	PreviousLocationWorld.Reset();
+	bHasPreviousLocation = false;
 #endif
 
 	if (GMapTeleportHookSubsystem.Get() == this)
@@ -670,6 +676,114 @@ void UMapTeleportSubsystem::HandleServerTeleportRequest(
 	}
 }
 
+void UMapTeleportSubsystem::HandleServerTeleportBackRequest(
+	AFGPlayerController* PC,
+	UMapTeleportRCO* RCO,
+	int32 RequestId)
+{
+	auto Reject = [RCO, RequestId](EMapTeleportResult Reason)
+	{
+		if (RCO)
+		{
+			RCO->Client_TeleportFinished(RequestId, Reason, FVector::ZeroVector);
+		}
+	};
+
+	if (!PC || !PC->HasAuthority())
+	{
+		return;
+	}
+
+	UWorld* World = PC->GetWorld();
+	AFGCharacterPlayer* Character = Cast<AFGCharacterPlayer>(PC->GetPawn());
+	if (!World || !Character)
+	{
+		Reject(EMapTeleportResult::NotAllowedNow);
+		return;
+	}
+
+	const double Now = FPlatformTime::Seconds();
+	if (const double* LastTime = LastTeleportRequestTime.Find(PC))
+	{
+		if (Now - *LastTime < TeleportCooldownSeconds)
+		{
+			Reject(EMapTeleportResult::Busy);
+			return;
+		}
+	}
+
+	if (ActiveServerJobs.Contains(PC))
+	{
+		Reject(EMapTeleportResult::Busy);
+		return;
+	}
+
+	if (Character->IsDrivingVehicle())
+	{
+		Reject(EMapTeleportResult::InVehicle);
+		return;
+	}
+
+	const UFGCharacterMovementComponent* FGMove = Character->GetFGMovementComponent();
+	if (!Character->IsAliveAndWell()
+		|| Character->IsRagdolled()
+		|| Character->IsInPortal()
+		|| (FGMove && FGMove->IsInHyperPipe()))
+	{
+		Reject(EMapTeleportResult::NotAllowedNow);
+		return;
+	}
+
+	const FPreviousTeleportLocation* Prev = PreviousLocations.Find(PC);
+	if (!Prev || Prev->World.Get() != World || !FMapTeleportLanding::IsInsidePlayableWorldXY(Prev->Location.X, Prev->Location.Y))
+	{
+		Reject(EMapTeleportResult::NoPreviousLocation);
+		return;
+	}
+
+	LastTeleportRequestTime.Add(PC, Now);
+
+	const FVector HoldLoc(
+		Prev->Location.X,
+		Prev->Location.Y,
+		FMath::Clamp(Prev->Location.Z + 250.0, -40000.0, 280000.0));
+
+	FServerTeleportJob Job;
+	Job.RCO = RCO;
+	Job.PC = PC;
+	Job.Character = Character;
+	Job.TargetWorldXY = FVector(Prev->Location.X, Prev->Location.Y, 0.0);
+	Job.ExactTargetLocation = Prev->Location;
+	Job.TargetRotation = Prev->Rotation;
+	Job.HoldLocation = HoldLoc;
+	Job.OriginLocation = Character->GetActorLocation();
+	Job.OriginRotation = Character->GetActorRotation();
+	Job.RequestId = RequestId;
+	Job.StartedAt = Now;
+	Job.bIsBackTeleport = true;
+	Job.bHeightCheckedUpfront = true;
+	Job.bClientStreamingReady = PC->IsLocalController();
+
+	FServerTeleportJob& StoredJob = ActiveServerJobs.Add(PC, Job);
+	SuppressFogOfWarForJob(World, StoredJob);
+
+	if (UCharacterMovementComponent* Move = Character->GetCharacterMovement())
+	{
+		Move->StopMovementImmediately();
+		Move->SetMovementMode(MOVE_Flying);
+	}
+
+	Character->TeleportTo(HoldLoc, StoredJob.OriginRotation, false, true);
+
+	UE_LOG(LogMapTeleport, Log, TEXT("Teleport-back request %d: holding player at %s"),
+		RequestId, *HoldLoc.ToCompactString());
+
+	if (RCO)
+	{
+		RCO->Client_TeleportHold(RequestId, HoldLoc);
+	}
+}
+
 void UMapTeleportSubsystem::HandleServerClientStreamingComplete(AFGPlayerController* PC, int32 RequestId)
 {
 	if (!PC)
@@ -771,18 +885,25 @@ void UMapTeleportSubsystem::TickServerJobs(double Now)
 
 		FVector StandCenter = FVector::ZeroVector;
 		FVector FeetLoc = FVector::ZeroVector;
-		const bool bFound = FMapTeleportLanding::FindSafeLanding(
-			Character->GetWorld(),
-			Character,
-			Job.TargetWorldXY.X,
-			Job.TargetWorldXY.Y,
-			StandCenter,
-			FeetLoc);
+		const bool bFound = Job.bIsBackTeleport
+			? FMapTeleportLanding::FindSafeLandingNearExact(
+				Character->GetWorld(),
+				Character,
+				Job.ExactTargetLocation,
+				StandCenter,
+				FeetLoc)
+			: FMapTeleportLanding::FindSafeLanding(
+				Character->GetWorld(),
+				Character,
+				Job.TargetWorldXY.X,
+				Job.TargetWorldXY.Y,
+				StandCenter,
+				FeetLoc);
 
 		if (bFound)
 		{
 			// On headless dedicated servers without GPU HeightData_Test access, validate against actual terrain Z.
-			if (!Job.bHeightCheckedUpfront && Job.OriginalFogByte < 255)
+			if (!Job.bIsBackTeleport && !Job.bHeightCheckedUpfront && Job.OriginalFogByte < 255)
 			{
 				const uint8 RequiredFog = FMapTeleportFogCheck::WorldZToFogByte(FeetLoc.Z);
 				if (static_cast<int32>(Job.OriginalFogByte) + 6 < static_cast<int32>(RequiredFog))
@@ -797,14 +918,25 @@ void UMapTeleportSubsystem::TickServerJobs(double Now)
 				}
 			}
 
-			const FRotator LandingRot(0.0, Job.OriginRotation.Yaw, 0.0);
+			const double LandingYaw = Job.bIsBackTeleport ? Job.TargetRotation.Yaw : Job.OriginRotation.Yaw;
+			const FRotator LandingRot(0.0, LandingYaw, 0.0);
 			Character->TeleportTo(StandCenter, LandingRot, false, true);
 			if (UCharacterMovementComponent* Move = Character->GetCharacterMovement())
 			{
 				Move->StopMovementImmediately();
 				Move->SetMovementMode(MOVE_Walking);
 			}
+			if (Job.bIsBackTeleport)
+			{
+				PC->ClientSetRotation(LandingRot, true);
+			}
 			Character->SetLastSafeLocation(StandCenter);
+
+			FPreviousTeleportLocation PrevLoc;
+			PrevLoc.World = Character->GetWorld();
+			PrevLoc.Location = Job.OriginLocation;
+			PrevLoc.Rotation = Job.OriginRotation;
+			PreviousLocations.Add(PC, PrevLoc);
 
 			FPostLandingGuard Guard;
 			Guard.PC = PC;
@@ -829,8 +961,11 @@ void UMapTeleportSubsystem::TickServerJobs(double Now)
 		else
 		{
 			// If collision is still cooking after IsLevelStreamingComplete, hold briefly before giving up.
+			const double FloorCheckStartZ = Job.bIsBackTeleport
+				? FMath::Max(Job.ExactTargetLocation.Z + 300.0, Job.HoldLocation.Z + 100.0)
+				: 300000.0;
 			const bool bHasAnyFloor = FMapTeleportLanding::HasSolidFloorBelow(
-				Character->GetWorld(), Character, Job.TargetWorldXY.X, Job.TargetWorldXY.Y, 300000.0, -60000.0);
+				Character->GetWorld(), Character, Job.TargetWorldXY.X, Job.TargetWorldXY.Y, FloorCheckStartZ, -60000.0);
 			const bool bCanWaitForPhysics = !bTimedOut
 				&& !bHasAnyFloor
 				&& Job.BothReadyAt > 0.0
@@ -1066,7 +1201,8 @@ void UMapTeleportSubsystem::ShowOverlayForWorld(UWorld* World)
 	RemoveOverlayFromViewport();
 
 	OverlayWorld = World;
-	ActiveOverlay = SNew(SMapTeleportOverlay);
+	ActiveOverlay = SNew(SMapTeleportOverlay)
+		.OnBackClicked(FSimpleDelegate::CreateUObject(this, &UMapTeleportSubsystem::RequestTeleportBack));
 	World->GetGameViewport()->AddViewportWidgetContent(ActiveOverlay.ToSharedRef(), 110);
 }
 
@@ -1114,7 +1250,15 @@ void UMapTeleportSubsystem::UpdateOverlayState()
 		return;
 	}
 
+	UWorld* CurrentWorld = ActiveMapWidget.IsValid() ? ActiveMapWidget->GetWorld() : OverlayWorld.Get();
+	if (bHasPreviousLocation && PreviousLocationWorld.Get() != CurrentWorld)
+	{
+		bHasPreviousLocation = false;
+		PreviousLocationWorld.Reset();
+	}
+
 	UpdateOverlayPlacement();
+	ActiveOverlay->SetBackButtonVisible(bMapOpen && !ClientPending.bActive && bHasPreviousLocation);
 
 	if (ClientPending.bActive)
 	{
@@ -1231,7 +1375,9 @@ void UMapTeleportSubsystem::UpdateOverlayPlacement()
 		if (FooterHeight >= 24.0f && FooterHeight <= 220.0f && FooterWidth >= 300.0f)
 		{
 			const float LeftMargin = FMath::Max(16.0f, FooterWidth * 0.014f);
-			const float MaxWidth = FMath::Clamp(FooterWidth * 0.19f, 180.0f, 320.0f);
+			const float MaxWidth = bHasPreviousLocation
+				? FMath::Clamp(FooterWidth * 0.24f, 220.0f, 400.0f)
+				: FMath::Clamp(FooterWidth * 0.19f, 180.0f, 320.0f);
 			ActiveOverlay->SetFooterPlacement(
 				static_cast<float>(LocalTopLeft.X) + LeftMargin,
 				static_cast<float>(LocalTopLeft.Y),
@@ -1255,7 +1401,9 @@ void UMapTeleportSubsystem::UpdateOverlayPlacement()
 		if (FooterHeight >= 24.0f && FooterHeight <= 220.0f && FooterWidth >= 300.0f)
 		{
 			const float LeftMargin = FMath::Max(16.0f, FooterWidth * 0.014f);
-			const float MaxWidth = FMath::Clamp(FooterWidth * 0.19f, 180.0f, 320.0f);
+			const float MaxWidth = bHasPreviousLocation
+				? FMath::Clamp(FooterWidth * 0.24f, 220.0f, 400.0f)
+				: FMath::Clamp(FooterWidth * 0.19f, 180.0f, 320.0f);
 			ActiveOverlay->SetFooterPlacement(
 				static_cast<float>(LocalTopLeft.X) + LeftMargin,
 				static_cast<float>(LocalTopLeft.Y),
@@ -1266,11 +1414,14 @@ void UMapTeleportSubsystem::UpdateOverlayPlacement()
 	}
 
 	// Final fallback proportional to viewport size (matches bottom-left footer slot).
+	const float FallbackMaxWidth = bHasPreviousLocation
+		? FMath::Clamp(static_cast<float>(OverlaySize.X * 0.24), 220.0f, 400.0f)
+		: FMath::Clamp(static_cast<float>(OverlaySize.X * 0.19), 180.0f, 320.0f);
 	ActiveOverlay->SetFooterPlacement(
 		static_cast<float>(OverlaySize.X * 0.023),
 		static_cast<float>(OverlaySize.Y * 0.840),
 		static_cast<float>(OverlaySize.Y * 0.075),
-		FMath::Clamp(static_cast<float>(OverlaySize.X * 0.19), 180.0f, 320.0f));
+		FallbackMaxWidth);
 }
 
 bool UMapTeleportSubsystem::TryHandleMapClick(const FVector2D& ScreenSpacePos)
@@ -1374,6 +1525,59 @@ void UMapTeleportSubsystem::RequestMapTeleport(UWorld* World, const FVector2D& N
 	RCO->Server_RequestMapTeleport(RequestId, NormalizedMapPos);
 }
 
+void UMapTeleportSubsystem::RequestTeleportBack()
+{
+	UWorld* World = ActiveMapWidget.IsValid() ? ActiveMapWidget->GetWorld() : (OverlayWorld.IsValid() ? OverlayWorld.Get() : GetWorld());
+	if (!World)
+	{
+		return;
+	}
+
+	if (ClientPending.bActive)
+	{
+		SetTransientStatus(ResultToMessage(EMapTeleportResult::Busy), ColorStatusWarn, 2.5);
+		return;
+	}
+
+	if (!bHasPreviousLocation || PreviousLocationWorld.Get() != World)
+	{
+		bHasPreviousLocation = false;
+		PreviousLocationWorld.Reset();
+		SetTransientStatus(ResultToMessage(EMapTeleportResult::NoPreviousLocation), ColorStatusWarn, 2.5);
+		return;
+	}
+
+	AFGPlayerController* PC = Cast<AFGPlayerController>(World->GetFirstPlayerController());
+	AFGCharacterPlayer* Character = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+	if (!PC || !Character)
+	{
+		SetTransientStatus(ResultToMessage(EMapTeleportResult::NotAllowedNow), ColorStatusWarn, 2.5);
+		return;
+	}
+
+	if (Character->IsDrivingVehicle())
+	{
+		SetTransientStatus(ResultToMessage(EMapTeleportResult::InVehicle), ColorStatusWarn, 3.0);
+		return;
+	}
+
+	UMapTeleportRCO* RCO = PC->GetRemoteCallObjectOfClass<UMapTeleportRCO>();
+	if (!RCO)
+	{
+		SetTransientStatus(ResultToMessage(EMapTeleportResult::ServerMissingMod), ColorStatusError, 4.0);
+		return;
+	}
+
+	const int32 RequestId = ++NextClientRequestId;
+	ClientPending = FClientPendingTeleport();
+	ClientPending.RequestId = RequestId;
+	ClientPending.SentAt = FPlatformTime::Seconds();
+	ClientPending.bActive = true;
+
+	UpdateOverlayState();
+	RCO->Server_RequestTeleportBack(RequestId);
+}
+
 void UMapTeleportSubsystem::HandleClientTeleportHold(int32 RequestId, const FVector& HoldLocation)
 {
 	if (!ClientPending.bActive || ClientPending.RequestId != RequestId)
@@ -1449,6 +1653,11 @@ void UMapTeleportSubsystem::HandleClientTeleportFinished(
 
 	if (Result != EMapTeleportResult::Ok)
 	{
+		if (Result == EMapTeleportResult::NoPreviousLocation)
+		{
+			bHasPreviousLocation = false;
+			PreviousLocationWorld.Reset();
+		}
 		const FLinearColor Color = (Result == EMapTeleportResult::NoSafeLanding || Result == EMapTeleportResult::ServerMissingMod)
 			? ColorStatusError
 			: ColorStatusWarn;
@@ -1456,6 +1665,8 @@ void UMapTeleportSubsystem::HandleClientTeleportFinished(
 	}
 	else
 	{
+		bHasPreviousLocation = true;
+		PreviousLocationWorld = World;
 		TransientStatusText = FText::GetEmpty();
 		TransientStatusExpiresAt = 0.0;
 		UpdateOverlayState();
@@ -1508,13 +1719,21 @@ void UMapTeleportSubsystem::TickClientState(double Now)
 				}
 
 				const AFGCharacterPlayer* Character = Cast<AFGCharacterPlayer>(PC->GetPawn());
-				const bool bLocalFloorReady = Character && FMapTeleportLanding::HasSolidFloorBelow(
-					World,
-					Character,
-					ClientPending.HoldLocation.X,
-					ClientPending.HoldLocation.Y,
-					FMath::Max(ClientPending.HoldLocation.Z, 300000.0),
-					-60000.0);
+				const bool bLocalFloorReady = Character && (
+					FMapTeleportLanding::HasSolidFloorBelow(
+						World,
+						Character,
+						ClientPending.HoldLocation.X,
+						ClientPending.HoldLocation.Y,
+						ClientPending.HoldLocation.Z + 200.0,
+						-60000.0)
+					|| FMapTeleportLanding::HasSolidFloorBelow(
+						World,
+						Character,
+						ClientPending.HoldLocation.X,
+						ClientPending.HoldLocation.Y,
+						300000.0,
+						-60000.0));
 
 				const bool bGraceElapsed = (Now - ClientPending.StreamReadyAt) >= ClientFloorCheckGraceSeconds;
 				if (bLocalFloorReady || bGraceElapsed)

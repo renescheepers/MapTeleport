@@ -60,6 +60,8 @@ namespace
 		double KillZ,
 		double X,
 		double Y,
+		double TraceFromZ,
+		double TraceToZ,
 		FVector& OutStandCenter,
 		FVector& OutFeet)
 	{
@@ -70,8 +72,8 @@ namespace
 		FHitResult Hit;
 		if (!World->LineTraceSingleByChannel(
 			Hit,
-			FVector(X, Y, SkyTraceStartZ),
-			FVector(X, Y, SkyTraceEndZ),
+			FVector(X, Y, TraceFromZ),
+			FVector(X, Y, TraceToZ),
 			Channel,
 			Params,
 			Resp))
@@ -215,7 +217,7 @@ bool FMapTeleportLanding::FindSafeLanding(
 			const double CandidateX = TargetX + Radius * FMath::Cos(Angle);
 			const double CandidateY = TargetY + Radius * FMath::Sin(Angle);
 
-			if (EvaluateCandidate(World, Character, Capsule, WaterVolumes, KillZ, CandidateX, CandidateY, OutStandCenter, OutFeetLocation))
+			if (EvaluateCandidate(World, Character, Capsule, WaterVolumes, KillZ, CandidateX, CandidateY, SkyTraceStartZ, SkyTraceEndZ, OutStandCenter, OutFeetLocation))
 			{
 				return true;
 			}
@@ -223,4 +225,67 @@ bool FMapTeleportLanding::FindSafeLanding(
 	}
 
 	return false;
+}
+
+bool FMapTeleportLanding::FindSafeLandingNearExact(
+	UWorld* World,
+	const ACharacter* Character,
+	const FVector& TargetLocation,
+	FVector& OutStandCenter,
+	FVector& OutFeetLocation)
+{
+	if (!World || !Character)
+	{
+		return false;
+	}
+
+	const UCapsuleComponent* Capsule = Character->GetCapsuleComponent();
+	if (!Capsule)
+	{
+		return false;
+	}
+
+	TArray<const APhysicsVolume*, TInlineAllocator<32>> WaterVolumes;
+	for (TActorIterator<APhysicsVolume> It(World); It; ++It)
+	{
+		if (It->bWaterVolume)
+		{
+			WaterVolumes.Add(*It);
+		}
+	}
+
+	const double KillZ = GetKillZ(World);
+
+	// Try the exact previous floor first so caves and interior factory levels return to the same elevation.
+	if (EvaluateCandidate(
+		World, Character, Capsule, WaterVolumes, KillZ,
+		TargetLocation.X, TargetLocation.Y,
+		TargetLocation.Z + 80.0, TargetLocation.Z - 400.0,
+		OutStandCenter, OutFeetLocation))
+	{
+		return true;
+	}
+
+	static constexpr double NearRadiiCm[] = { 200.0, 400.0, 700.0, 1000.0, 1500.0 };
+	for (const double Radius : NearRadiiCm)
+	{
+		const int32 Steps = FMath::Max(12, FMath::CeilToInt(2.0 * PI * Radius / 250.0));
+		for (int32 Step = 0; Step < Steps; ++Step)
+		{
+			const double Angle = (2.0 * PI * Step) / Steps;
+			const double CandidateX = TargetLocation.X + Radius * FMath::Cos(Angle);
+			const double CandidateY = TargetLocation.Y + Radius * FMath::Sin(Angle);
+
+			if (EvaluateCandidate(
+				World, Character, Capsule, WaterVolumes, KillZ,
+				CandidateX, CandidateY,
+				TargetLocation.Z + 250.0, TargetLocation.Z - 800.0,
+				OutStandCenter, OutFeetLocation))
+			{
+				return true;
+			}
+		}
+	}
+
+	return FindSafeLanding(World, Character, TargetLocation.X, TargetLocation.Y, OutStandCenter, OutFeetLocation);
 }
